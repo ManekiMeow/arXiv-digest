@@ -174,87 +174,58 @@ STATE_MAX_AGE_DAYS = 8
 # --------------------------------------------------------------------------
 
 def load_state():
-    """Return (last_run, sent, last_delivered).
+    """Return (last announcement date, seen versioned IDs).
 
-    last_run is where the next harvest window starts: it only advances after a
-    *complete* OAI-PMH harvest was delivered. last_delivered is when anything
-    last reached Slack, including an RSS fallback digest, and is what
-    --once-per-day checks. sent maps versioned arXiv id -> ISO date seen.
+    Legacy timestamps only migrate the old ID list. They do not prove any
+    announcement was delivered (the old cutoff could miss the whole issue).
     """
     try:
         with open(STATE_FILE) as f:
             data = json.load(f)
-        last_run = datetime.datetime.fromisoformat(data["last_run"])
         raw = data.get("sent_ids", {})
         if isinstance(raw, list):
-            # Migrate the old list format; assume everything was seen at last_run.
-            sent = {pid: last_run.isoformat() for pid in raw}
+            sent = {pid: data["last_run"] for pid in raw}
         else:
             sent = dict(raw)
-        delivered = data.get("last_delivered")
-        last_delivered = datetime.datetime.fromisoformat(delivered) if delivered else last_run
-        return last_run, sent, max(last_run, last_delivered)
+        issue = data.get("last_announcement")
+        return datetime.date.fromisoformat(issue) if issue else None, sent
     except (FileNotFoundError, KeyError, ValueError, TypeError):
-        return None, {}, None
+        return None, {}
 
 
-def save_state(last_run, sent, last_delivered=None):
-    """Persist state, dropping ids older than STATE_MAX_AGE_DAYS."""
-    cutoff = last_run - datetime.timedelta(days=STATE_MAX_AGE_DAYS)
+def save_state(delivered, sent, issue=None):
+    """Persist the delivered issue and prune old versioned IDs."""
+    cutoff = delivered - datetime.timedelta(days=STATE_MAX_AGE_DAYS)
     pruned = {}
     for pid, seen_iso in sent.items():
         try:
             seen = datetime.datetime.fromisoformat(seen_iso)
+            if seen.tzinfo is not None and seen >= cutoff:
+                pruned[pid] = seen_iso
         except (ValueError, TypeError):
             continue
-        if seen >= cutoff:
-            pruned[pid] = seen_iso
-    dropped = len(sent) - len(pruned)
-    if dropped:
-        logger.info("Pruned %d state entries older than %d days", dropped, STATE_MAX_AGE_DAYS)
+    state = {"last_run": delivered.isoformat(),  # legacy reader compatibility
+             "last_delivered": delivered.isoformat(),
+             "sent_ids": pruned}
+    if issue is not None:
+        state["last_announcement"] = issue.isoformat()
     with open(STATE_FILE, "w") as f:
-        json.dump({"last_run": last_run.isoformat(),
-                   "last_delivered": (last_delivered or last_run).isoformat(),
-                   "sent_ids": pruned}, f, indent=1)
+        json.dump(state, f, indent=1)
 
 
-def missed_weekdays(last_run, now):
+def missed_weekdays(last_issue, issue):
     """Count Mon-Fri days between two runs that should have produced a digest.
 
     A normal weekday gap is 1 day and a Friday->Monday gap is 3, so both come
     out as 0 here; anything above that means a scheduled run never happened.
     """
-    day = last_run.date() + datetime.timedelta(days=1)
+    day = last_issue + datetime.timedelta(days=1)
     missed = 0
-    while day < now.date():
+    while day < issue:
         if day.weekday() < 5:
             missed += 1
         day += datetime.timedelta(days=1)
     return missed
-
-
-def delivered_today(last_run, now):
-    """True if the last delivered digest falls on the same DIGEST_TZ day as now.
-
-    Scheduled runs pass --once-per-day so that the catch-up cron, and the main
-    cron when GitHub delivers it after the catch-up one, post at most one digest
-    per Berlin day. last_run only advances once a digest actually reached Slack.
-    """
-    if last_run is None:
-        return False
-    tz = zoneinfo.ZoneInfo(config.DIGEST_TZ)
-    return last_run.astimezone(tz).date() == now.astimezone(tz).date()
-
-
-def get_cutoff(last_run):
-    now = datetime.datetime.now(datetime.timezone.utc)
-    if last_run is not None:
-        cutoff = max(last_run, now - datetime.timedelta(days=7))
-    elif now.weekday() == 0:
-        cutoff = now - datetime.timedelta(days=3)
-    else:
-        cutoff = now - datetime.timedelta(days=1)
-    return cutoff, now
 
 
 # --------------------------------------------------------------------------
@@ -587,7 +558,7 @@ def _parse_record(record):
 
 
 # --------------------------------------------------------------------------
-# RSS fallback
+# RSS announcement
 # --------------------------------------------------------------------------
 
 RSS_NS = {
@@ -597,73 +568,76 @@ RSS_NS = {
 RSS_RETRIES = 3
 
 
+ARXIV_TZ = zoneinfo.ZoneInfo("America/New_York")
+
+
+def _rss_date(value):
+    """Parse an explicit RSS announcement timestamp (never guess 'now')."""
+    stamp = email.utils.parsedate_to_datetime(value or "")
+    if stamp.tzinfo is None:
+        raise ValueError("RSS pubDate has no timezone")
+    return stamp
+
+
 def fetch_rss():
-    """Fetch the latest quant-ph announcement from rss.arxiv.org, or None."""
+    """Fetch the latest quant-ph announcement, or None on transport error."""
     with requests.Session() as session:
         session.headers.update({"User-Agent": config.USER_AGENT})
         xml_text = _request(session, config.ARXIV_RSS_URL, None, "RSS", RSS_RETRIES)
-    if xml_text is None:
-        return None
-    papers = parse_rss(xml_text)
-    logger.info("RSS feed: %d entries", len(papers))
-    return papers
+    return parse_rss(xml_text) if xml_text is not None else None
 
 
 def parse_rss(xml_text):
-    """Parse rss.arxiv.org's feed into the same paper dicts as _parse_record().
+    """Return (issue date, versioned papers), or None for an invalid feed.
 
-    The feed is exactly one announcement, so there is no window to apply; ids
-    are versioned like the OAI path's, so dedup against state.json still works.
-    Text fields carry the same TeX source as arXivRaw and are decoded the same way.
+    The channel pubDate identifies the issue; lastBuildDate is not a release
+    date. Refuse mixed or malformed items rather than marking partial coverage.
     """
     try:
-        channel = ET.fromstring(xml_text).find("channel")
-    except ET.ParseError as exc:
-        logger.error("Failed to parse the RSS feed: %s", exc)
-        return []
-    if channel is None:
-        logger.error("RSS feed has no channel element")
-        return []
-
-    papers = []
-    for item in channel.findall("item"):
-        guid = (item.findtext("guid") or "").strip()
-        match = re.fullmatch(r"(?:oai:arXiv\.org:)?(.+)v(\d+)", guid)
-        title = (item.findtext("title") or "").strip()
-        if not match or not title:
-            logger.warning("Skipping malformed RSS item (guid=%r)", guid)
-            continue
-        base_id, version = match.group(1), int(match.group(2))
-
-        # "arXiv:2611.06975v1 Announce Type: new  Abstract: ..."
-        description = item.findtext("description") or ""
-        abstract = description.split("Abstract:", 1)[1] if "Abstract:" in description else ""
-
-        announce_type = (item.findtext("arxiv:announce_type", namespaces=RSS_NS) or "").strip()
-        categories = [c.text.strip() for c in item.findall("category") if c.text]
-        primary_cat = categories[0] if categories else ""
-
-        try:
-            announced = email.utils.parsedate_to_datetime(item.findtext("pubDate") or "")
-        except (TypeError, ValueError):
-            announced = datetime.datetime.now(datetime.timezone.utc)
-
-        papers.append({
-            "id": f"{base_id}v{version}",
-            "base_id": base_id,
-            "version": version,
-            "title": _norm(_decode_latex(title)),
-            "abstract": _norm(_decode_latex(abstract)),
-            "authors": parse_authors(item.findtext("dc:creator", namespaces=RSS_NS) or ""),
-            "categories": categories,
-            "submitted": announced,
-            "updated": announced,
-            "is_replacement": announce_type.startswith("replace"),
-            "is_crosslist": primary_cat != "quant-ph",
-            "primary_category": primary_cat,
-            "url": f"https://arxiv.org/abs/{base_id}",
-        })
-    return papers
+        root = ET.fromstring(xml_text)
+        channel = root.find("channel")
+        if root.tag != "rss" or channel is None:
+            raise ValueError("missing RSS channel")
+        issue = _rss_date(channel.findtext("pubDate")).astimezone(ARXIV_TZ).date()
+        papers = {}
+        for item in channel.findall("item"):
+            guid = (item.findtext("guid") or "").strip()
+            match = re.fullmatch(r"(?:oai:arXiv\.org:)?(\d{4}\.\d{4,5}|[a-zA-Z.-]+/\d{7})v([1-9]\d*)", guid)
+            title = (item.findtext("title") or "").strip()
+            if not match or not title:
+                raise ValueError(f"malformed RSS item (guid={guid!r})")
+            base_id, version = match.group(1), int(match.group(2))
+            announced = _rss_date(item.findtext("pubDate"))
+            if announced.astimezone(ARXIV_TZ).date() != issue:
+                raise ValueError(f"item {guid} belongs to a different announcement")
+            description = item.findtext("description") or ""
+            _, sep, abstract = description.partition("Abstract:")
+            announce_type = (item.findtext("arxiv:announce_type", namespaces=RSS_NS) or "").strip()
+            categories = [c.text.strip() for c in item.findall("category") if c.text]
+            creators = item.findtext("dc:creator", namespaces=RSS_NS)
+            if (not sep or not categories or not creators
+                    or announce_type not in {"new", "cross", "replace", "replace-cross"}):
+                raise ValueError(f"incomplete RSS metadata ({guid})")
+            pid = f"{base_id}v{version}"
+            papers.setdefault(pid, {
+                "id": pid,
+                "base_id": base_id,
+                "version": version,
+                "title": _norm(_decode_latex(title)),
+                "abstract": _norm(_decode_latex(abstract)),
+                "authors": parse_authors(creators),
+                "categories": categories,
+                "submitted": None,  # RSS publishes announcement, not submission time
+                "updated": announced,
+                "is_replacement": announce_type.startswith("replace"),
+                "is_crosslist": announce_type in {"cross", "replace-cross"},
+                "primary_category": categories[0],
+                "url": f"https://arxiv.org/abs/{pid}",
+            })
+    except (ET.ParseError, TypeError, ValueError) as exc:
+        logger.error("Invalid arXiv RSS announcement: %s", exc)
+        return None
+    return issue, list(papers.values())
 
 
 # --------------------------------------------------------------------------
@@ -735,7 +709,7 @@ def match_watched_authors(paper):
 
 
 def filter_papers(papers, cutoff):
-    """Keep entries whose *announcement* moment falls in the window."""
+    """Filter original OAI records by version submission date (not used for delivery)."""
     return [p for p in papers if p["updated"] >= cutoff]
 
 
@@ -935,111 +909,70 @@ def build_digest(recent):
     return theme_buckets, author_watch, replacements
 
 
-def main():
+def main(argv=None, *, now=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true",
                         help="print the Slack payload instead of posting")
     parser.add_argument("--from-file",
-                        help="parse a saved OAI-PMH ListRecords response instead of fetching")
-    parser.add_argument("--once-per-day", action="store_true",
-                        help=f"exit quietly if a digest already went out today ({config.DIGEST_TZ})")
-    args = parser.parse_args()
+                        help="preview a saved arXiv RSS issue (requires --dry-run)")
+    parser.add_argument("--once-per-day", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if args.from_file and not args.dry_run:
+        parser.error("--from-file requires --dry-run")
 
-    last_run, sent, last_delivered = load_state()
-    cutoff, now = get_cutoff(last_run)
-
-    if args.once_per_day and delivered_today(last_delivered, now):
-        logger.info("Today's digest already went out at %s; nothing to do.",
-                    last_delivered.isoformat())
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    expected = now.astimezone(ARXIV_TZ).date()
+    last_issue, sent = (None, {}) if args.dry_run else load_state()
+    if not args.dry_run and last_issue is not None and last_issue >= expected:
+        logger.info("Announcement %s already covered; nothing to do.", expected)
         sys.exit(0)
-    # OAI-PMH `from` is day-granular, so it is floored to the window's UTC date
-    # and pulled back one more day: a coarse server-side pre-filter that can only
-    # ever over-fetch. The exact window is still enforced by filter_papers(), and
-    # papers re-offered from an earlier run are dropped by their versioned id
-    # (state.json keeps 8 days of ids, longer than the 7-day maximum window).
-    harvest_from = cutoff.date() - datetime.timedelta(days=1)
-    logger.info("Window: entries updated since %s (harvesting from %s)",
-                cutoff.isoformat(), harvest_from.isoformat())
 
-    if last_delivered is not None:
-        missed = missed_weekdays(last_delivered, now)
-        if missed:
-            logger.warning(
-                "No digest ran on %d scheduled weekday(s) since %s - the "
-                "schedule was skipped or never fired. This run covers the gap.",
-                missed, last_delivered.isoformat(),
-            )
-
-    from_rss = False
     if args.from_file:
-        with open(args.from_file) as f:
-            papers, _ = parse_oai_response(f.read())
+        with open(args.from_file, encoding="utf-8") as f:
+            batch = parse_rss(f.read())
     else:
-        papers = fetch_papers(harvest_from)
-        if papers is None:
-            # oaipmh.arxiv.org has gone silent for 20+ minutes at a time while
-            # the rest of arXiv stayed up. Post today's announcement from the
-            # RSS feed rather than nothing; the harvest window is left where it
-            # is, so the next successful harvest backfills any missed days.
-            logger.warning("OAI-PMH harvest failed; falling back to %s", config.ARXIV_RSS_URL)
-            papers = fetch_rss()
-            from_rss = True
-
-    if not papers:
-        logger.error("No papers retrieved from arXiv.")
+        batch = fetch_rss()
+    if batch is None:
+        logger.error("No valid arXiv announcement; leaving delivery state unchanged.")
+        sys.exit(1)
+    issue, papers = batch
+    if not args.from_file and issue != expected:
+        logger.error("RSS announcement is dated %s; expected %s. Not posting; retry after arXiv refreshes.",
+                     issue, expected)
         sys.exit(1)
 
-    in_window = papers if from_rss else filter_papers(papers, cutoff)
-    recent = [p for p in in_window if p["id"] not in sent]
-    logger.info("Entries in window after dedup: %d of %d fetched", len(recent), len(papers))
-
-    # A complete harvest moves the window on. An RSS digest only covers the
-    # latest announcement, so the window stays put for the next harvest.
-    next_window = now if not from_rss else (last_run or cutoff)
-
+    if last_issue is not None and (missed := missed_weekdays(last_issue, issue)):
+        logger.warning("%d weekdays since last covered issue %s. RSS serves one issue; "
+                       "check older dates separately for missed announcements.", missed, last_issue)
+    recent = [p for p in papers if p["id"] not in sent]
+    logger.info("Announcement %s: %d entries (%d after versioned dedup)", issue, len(papers), len(recent))
     theme_buckets, author_watch, replacements = build_digest(recent)
 
     if not theme_buckets and not author_watch and not replacements:
-        logger.info("No matching papers found.")
+        logger.info("No matching papers found in announcement %s.", issue)
         if args.dry_run:
-            print("(no matching papers)")
+            print(f"{issue}: (no matching papers)")
             sys.exit(0)
-        # Only advance the state once Slack has the message: with --once-per-day
-        # an advanced state tells the catch-up run that today is already done.
-        if send_no_papers_message(now.date()):
-            for p in recent:
-                sent[p["id"]] = now.isoformat()
-            save_state(next_window, sent, now)
+        delivered = send_no_papers_message(issue)
+    else:
+        total = sum(len(v) for v in theme_buckets.values())
+        blocks = build_blocks(theme_buckets, author_watch, replacements,
+                              issue, total, len(theme_buckets))
+        fallback = (f"arXiv quant-ph Digest - {issue}: {total} theme papers, "
+                    f"{len(author_watch)} author watch, {len(replacements)} replacements")
+        if args.dry_run:
+            for i, chunk in enumerate(chunk_blocks(blocks), 1):
+                print(f"===== message {i} ({len(chunk)} blocks) =====")
+                print(json.dumps({"text": fallback, "blocks": chunk}, indent=2, ensure_ascii=False))
             sys.exit(0)
+        delivered = send_slack_message(blocks, fallback)
+
+    if not delivered:
         sys.exit(1)
-
-    total = sum(len(v) for v in theme_buckets.values())
-    blocks = build_blocks(theme_buckets, author_watch, replacements,
-                          now.date(), total, len(theme_buckets))
-    if from_rss:
-        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": (
-            "arXiv's harvesting service (OAI-PMH) was unavailable, so this digest "
-            "covers only today's announcement, from the RSS feed. Any earlier "
-            "days it missed will follow once the service is back.")}]})
-    fallback = (f"arXiv quant-ph Digest - {now.date()}: {total} theme papers, "
-                f"{len(author_watch)} author watch, {len(replacements)} replacements")
-
-    logger.info("Digest: %d theme papers / %d themes, %d author watch, %d replacements%s",
-                total, len(theme_buckets), len(author_watch), len(replacements),
-                " (RSS fallback)" if from_rss else "")
-
-    if args.dry_run:
-        for i, chunk in enumerate(chunk_blocks(blocks), 1):
-            print(f"===== message {i} ({len(chunk)} blocks) =====")
-            print(json.dumps({"text": fallback, "blocks": chunk}, indent=2, ensure_ascii=False))
-        sys.exit(0)
-
-    if send_slack_message(blocks, fallback):
-        for p in recent:
-            sent[p["id"]] = now.isoformat()
-        save_state(next_window, sent, now)
-        sys.exit(0)
-    sys.exit(1)
+    for paper in recent:
+        sent[paper["id"]] = now.isoformat()
+    save_state(now, sent, issue)
+    sys.exit(0)
 
 
 if __name__ == "__main__":

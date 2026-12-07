@@ -292,7 +292,7 @@ check("state outlives the widest window", digest.STATE_MAX_AGE_DAYS > 7, True)
 print("\n=== missed run detection ===")
 def at(y, m, d, h=2, mi=17):
     return datetime.datetime(y, m, d, h, mi, tzinfo=datetime.timezone.utc)
-MW = digest.missed_weekdays
+MW = lambda a, b: digest.missed_weekdays(a.date(), b.date())
 # 2026-08-24 is a Monday, 2026-08-28 a Friday.
 check("consecutive weekdays",     MW(at(2026, 8, 25), at(2026, 8, 26)), 0)
 check("Fri -> Mon is not a gap",  MW(at(2026, 8, 21), at(2026, 8, 24)), 0)
@@ -301,110 +301,100 @@ check("Fri -> Tue misses Monday", MW(at(2026, 8, 21), at(2026, 8, 25)), 1)
 check("Wed -> Fri misses Thu",    MW(at(2026, 8, 26), at(2026, 8, 28)), 1)
 check("Mon -> Mon misses Tue-Fri", MW(at(2026, 8, 17), at(2026, 8, 24)), 4)
 
-print("\n=== once-per-day guard (main + catch-up crons) ===")
-DT = digest.delivered_today
-check("never delivered",               DT(None, at(2026, 11, 4, 9, 30)), False)
-check("main run delivered this morning", DT(at(2026, 11, 4, 7, 40), at(2026, 11, 4, 9, 30)), True)
-check("last delivery was yesterday",   DT(at(2026, 11, 3, 7, 40), at(2026, 11, 4, 9, 30)), False)
-# The day is Berlin's, not UTC's: 23:30 UTC on the 3rd is already the 4th in CET.
-check("Berlin midnight, CET",          DT(at(2026, 11, 3, 23, 30), at(2026, 11, 4, 9, 30)), True)
-check("before Berlin midnight, CET",   DT(at(2026, 11, 3, 22, 30), at(2026, 11, 4, 9, 30)), False)
-# ...and 22:30 UTC is already the next day in CEST.
-check("Berlin midnight, CEST",         DT(at(2026, 7, 6, 22, 30), at(2026, 7, 7, 6, 0)), True)
-
-print("\n=== main(): --once-per-day and state handling ===")
+print("\n=== announcement-driven delivery ===")
 import tempfile
 from unittest import mock
 
-def _run_main(argv, state=None, *, papers=None, send_ok=True, rss=None, slack=None):
-    """Run digest.main() offline. Returns (exit code, saved state or None, fetched?).
-
-    papers=None makes the OAI harvest fail; rss is what the RSS fallback returns
-    (None = also failed); slack collects the blocks a digest would have posted.
-    """
-    path = os.path.join(tempfile.mkdtemp(), "state.json")
-    if state is not None:
-        with open(path, "w") as f:
-            json.dump(state, f)
-    fetched = []
-    def fake_fetch(from_date):
-        fetched.append(from_date)
-        return papers
-    def fake_send(blocks, fallback):
-        if slack is not None:
-            slack.append(blocks)
-        return send_ok
-    with mock.patch.object(digest, "STATE_FILE", path), \
-         mock.patch.object(digest, "fetch_papers", fake_fetch), \
-         mock.patch.object(digest, "fetch_rss", lambda: rss), \
-         mock.patch.object(digest, "send_slack_message", fake_send), \
-         mock.patch.object(digest, "send_no_papers_message", lambda d: send_ok), \
-         mock.patch.object(sys, "argv", ["digest.py", *argv]):
-        try:
-            digest.main()
-            code = 0
-        except SystemExit as exc:
-            code = exc.code
-    saved = json.load(open(path)) if os.path.exists(path) else None
-    return code, saved, bool(fetched)
-
-real_now = datetime.datetime.now(datetime.timezone.utc)
-today_state = {"last_run": (real_now - datetime.timedelta(minutes=5)).isoformat(), "sent_ids": {}}
-code, saved, fetched = _run_main(["--once-per-day"], today_state)
-check("catch-up skips when today is done", (code, fetched), (0, False))
-check("catch-up leaves state untouched",  saved, today_state)
-code, saved, fetched = _run_main([], today_state)
-check("manual run is not blocked",        fetched, True)
-
-stale = {"last_run": (real_now - datetime.timedelta(days=2)).isoformat(), "sent_ids": {}}
-code, saved, fetched = _run_main(["--once-per-day"], stale)
-check("catch-up runs after a failed day", fetched, True)
-check("OAI and RSS both down fails",      code, 1)
-check("OAI and RSS both down keeps state", saved, stale)
-
-print("\n=== RSS fallback ===")
 RSS = fixture("rss_quant-ph.xml")
-rss_papers = digest.parse_rss(RSS)
-check("rss parses every item",         [p["id"] for p in rss_papers],
+issue, rss_papers = digest.parse_rss(RSS)
+check("channel pubDate defines the issue", issue.isoformat(), "2026-11-06")
+check("rss parses every item", [p["id"] for p in rss_papers],
       ["2611.06975v1", "2611.03699v2", "2011.04672v3", "2508.00351v3"])
 check("rss replacement from announce type",
       [p["is_replacement"] for p in rss_papers], [False, False, True, True])
-check("rss cross-list from primary category",
+check("v2 cross-list is not an RSS replacement",
+      (rss_papers[1]["version"], rss_papers[1]["is_replacement"], rss_papers[1]["is_crosslist"]),
+      (2, False, True))
+check("rss cross-list labelled with primary category",
       [p["primary_category"] for p in rss_papers if p["is_crosslist"]], ["physics.chem-ph", "cs.CR"])
-check("rss authors TeX-decoded",       rss_papers[0]["authors"][-1], "Tamás Vaszary")
+check("rss authors TeX-decoded", rss_papers[0]["authors"][-1], "Tamás Vaszary")
 check("rss abstract without preamble", rss_papers[0]["abstract"].startswith("Quantum algorithms"), True)
-check("rss same keys as OAI records",  set(rss_papers[0]), set(digest.parse_oai_response(RECORDS)[0][0]))
-check("rss garbage is empty, not a crash", digest.parse_rss("<html>"), [])
+check("revision uses a versioned link", rss_papers[2]["url"], "https://arxiv.org/abs/2011.04672v3")
+check("rss garbage is rejected", digest.parse_rss("<html>"), None)
+check("missing channel date is rejected",
+      digest.parse_rss(RSS.replace("<pubDate>Fri, 06 Nov 2026 00:00:00 -0500</pubDate>", "", 1)), None)
+check("mixed item date is not a partial success",
+      digest.parse_rss(RSS.replace("Fri, 06 Nov", "Thu, 05 Nov", 2).replace("Thu, 05 Nov", "Fri, 06 Nov", 1)),
+      None)
+check("malformed item is not a partial success",
+      digest.parse_rss(RSS.replace("2611.06975v1</guid>", "2611.06975</guid>")), None)
+head, _, _ = RSS.partition("<item>")
+empty = digest.parse_rss(head + "</channel></rss>")
+check("a valid dated empty issue is distinguishable from failure", empty, (issue, []))
 
-# 2026-11-06: OAI-PMH silent for the whole retry budget, RSS fine.
-posted = []
-everything = lambda recent: ({"Squeezed light": list(recent)}, [], [])
-with mock.patch.object(digest, "build_digest", everything):
-    code, saved, _ = _run_main(["--once-per-day"], stale, papers=None, rss=rss_papers, slack=posted)
-check("OAI down + RSS up posts",              code, 0)
-check("RSS digest says it is partial",       "unavailable" in json.dumps(posted), True)
-check("RSS digest keeps the harvest window", saved["last_run"], stale["last_run"])
-check("RSS digest records the delivery",     saved["last_delivered"] > stale["last_run"], True)
-check("RSS papers are marked sent",          sorted(saved["sent_ids"]), sorted(p["id"] for p in rss_papers))
-code, _, fetched = _run_main(["--once-per-day"], saved)
-check("catch-up skips after an RSS delivery", (code, fetched), (0, False))
-# Next morning OAI is back: the window still starts before the outage, so the
-# missed days are harvested, and what RSS already posted is not posted again.
-code, saved2, fetched = _run_main([], saved, papers=rss_papers, slack=posted)
-check("backfill harvest runs",               fetched, True)
-check("backfill skips RSS-posted papers",    code, 0)  # all deduped -> 'no papers'
-check("backfill advances the window",        saved2["last_run"] > stale["last_run"], True)
 
-# A window with nothing to post: state only advances once Slack has the message,
-# otherwise the catch-up run would think today was already delivered.
-quiet = digest.parse_oai_response(RECORDS)[0]
-with mock.patch.object(digest, "build_digest", lambda recent: ({}, [], [])):
-    code, saved, _ = _run_main(["--once-per-day"], stale, papers=quiet, send_ok=False)
-    check("unsent 'no papers' message fails",  code, 1)
-    check("unsent 'no papers' keeps the state", saved, stale)
-    code, saved, _ = _run_main(["--once-per-day"], stale, papers=quiet, send_ok=True)
-    check("sent 'no papers' message succeeds", code, 0)
-    check("sent 'no papers' advances the state", saved["last_run"] > stale["last_run"], True)
+def _run_main(argv, state=None, *, batch=None, send_ok=True, now=None):
+    """Run the actual entry point with stub feeds and Slack; return side effects."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.json")
+        if state is not None:
+            with open(path, "w") as f:
+                json.dump(state, f)
+        posts = []
+
+        def post(data):
+            posts.append(data)
+            return send_ok
+
+        with mock.patch.object(digest, "STATE_FILE", path), \
+             mock.patch.object(digest, "fetch_rss", return_value=batch) as fetch, \
+             mock.patch.object(digest, "fetch_papers", side_effect=AssertionError("OAI must not run")), \
+             mock.patch.object(digest, "send_slack_message", lambda blocks, fallback: post((blocks, fallback))), \
+             mock.patch.object(digest, "send_no_papers_message", post):
+            try:
+                digest.main(argv, now=now or at(2026, 11, 6, 7))
+            except SystemExit as exc:
+                code = exc.code
+        if os.path.exists(path):
+            with open(path) as f:
+                saved = json.load(f)
+        else:
+            saved = None
+    return code, saved, fetch.call_count, posts
+
+
+# Regression: an old OAI cutoff (even after midnight for this issue) does not
+# veto it; an old version is filtered without blocking its new announcement.
+old = {"last_run": at(2026, 11, 6, 6).isoformat(), "sent_ids": ["2011.04672v2"]}
+announcement = [dict(p, title="Homodyne " + p["title"]) for p in rss_papers]
+code, saved, fetched, posted = _run_main([], old, batch=(issue, announcement))
+check("legacy no-match marker does not suppress the issue", (code, fetched, len(posted)), (0, 1, 1))
+check("actually posts the newly announced old replacement", "2011.04672v3" in json.dumps(posted), True)
+check("only success records this announcement", saved["last_announcement"], "2026-11-06")
+check("legacy sent IDs retained across upgrade", "2011.04672v2" in saved["sent_ids"], True)
+check("catch-up skips same verified issue without fetching",
+      _run_main(["--once-per-day"], saved), (0, saved, 0, []))
+check("manual live rerun also skips the same issue", _run_main([], saved), (0, saved, 0, []))
+date_before = issue - datetime.timedelta(days=1)
+date_after = issue + datetime.timedelta(days=1)
+for label, batch in [("transport failure", None), ("stale issue", (date_before, announcement)),
+                     ("future issue", (date_after, announcement))]:
+    check(label + " never posts or advances state",
+          _run_main([], old, batch=batch), (1, old, 1, []))
+code, kept, _, posted = _run_main([], old, batch=(issue, announcement), send_ok=False)
+check("Slack failure leaves the issue available for catch-up", (code, kept, len(posted)), (1, old, 1))
+code, saved_empty, _, posted = _run_main([], old, batch=empty)
+check("valid dated empty issue posts and marks coverage",
+      (code, saved_empty["last_announcement"], posted), (0, "2026-11-06", [issue]))
+code, saved_dry, _, posted = _run_main(["--dry-run"], old, batch=(issue, announcement))
+check("dry run never posts or writes state", (code, saved_dry, posted), (0, old, []))
+next_issue = datetime.date(2026, 11, 9)
+newer = [dict(p) for p in announcement]
+newer.append(dict(announcement[2], id="2011.04672v4", version=4, url="https://arxiv.org/abs/2011.04672v4"))
+code, _, _, posted = _run_main([], saved, batch=(next_issue, newer), now=at(2026, 11, 9, 7))
+payload = json.dumps(posted)
+check("next issue skips seen versions but posts a newer one",
+      (code, "2011.04672v3" in payload, "2011.04672v4" in payload), (0, False, True))
 
 print("\n=== window filtering is still the real gate ===")
 # `from` is day-granular, so the harvest legitimately returns records from

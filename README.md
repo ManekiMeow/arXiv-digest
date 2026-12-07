@@ -1,9 +1,8 @@
 # arXiv quant-ph → Slack digest
 
 Posts a filtered digest of the daily arXiv quant-ph announcements to a Slack
-channel at a nominal **02:07 Europe/Berlin, Monday–Friday**, filtered by keyword
-themes and a watched-author list. The nominal time is set deliberately early —
-see the scheduling section below for why it lands mid-morning in practice.
+channel at a nominal **07:07 Europe/Berlin, Monday–Friday**, filtered by keyword
+themes and a watched-author list.
 
 ## Setup (about five minutes)
 
@@ -13,7 +12,8 @@ see the scheduling section below for why it lands mid-morning in practice.
    digest.py
    config.py
    test_digest.py
-   requirements.txt
+   pyproject.toml
+   uv.lock
    .github/workflows/digest.yml
    ```
 
@@ -36,117 +36,30 @@ see the scheduling section below for why it lands mid-morning in practice.
 
 That's it. The schedule takes over the next weekday morning.
 
-## How the 02:07 schedule survives DST
+## Announcement timing and retries
 
-GitHub cron is UTC-only and ignores daylight saving. So two crons are
-registered — `07 0 * * 1-5` (00:07 UTC = 02:07 Berlin under CEST) and
-`07 1 * * 1-5` (01:07 UTC = 02:07 Berlin under CET) — and the first step in the
-job keys off *which cron entry fired* (`github.event.schedule`) rather than the
-wall-clock hour on the runner, letting exactly one of the two through per day.
-Those two strings are duplicated into the job's `CRON_SUMMER` / `CRON_WINTER`
-env vars, which the guard compares against verbatim; if you edit the schedule,
-edit the env block in the same commit. Exactly one fires per day, year-round,
-with no edit needed in March or October.
+The digest reads the [quant-ph RSS issue](https://rss.arxiv.org/rss/quant-ph).
+arXiv's [RSS specification](https://info.arxiv.org/help/rss_specifications.html)
+defines the channel `pubDate` as the announcement date and identifies each
+version and announcement type. Papers are selected by that issue, not by upload
+time: an older submission or revision still appears when arXiv announces it.
 
-One caveat that is GitHub's, not this script's: scheduled workflows are queued
-on a best-effort basis and this repository has seen them delivered 4.8–5.7
-hours late (mean 5.3h over the last ten runs), so the nominal 02:07 actually
-lands around 07:20 Berlin. The nominal time is set three hours earlier than the
-07:00-ish arrival that is actually wanted, precisely to absorb that delay. If
-the digest must land at an exact minute, this is the wrong scheduler.
+The DST guard selects either 05:07 UTC (summer) or 06:07 UTC (winter), both
+07:07 Berlin, after the expected RSS refresh. A second cron at 08:37 UTC
+retries the same issue. GitHub may run either late. If RSS is stale, malformed
+or contains items from a different issue, the job exits without posting or
+marking the issue covered. A dated, valid empty issue can report no matches.
 
-## Catch-up run
+After Slack accepts the digest, `state.json` records that issue and stores
+versioned IDs for deduplication (pruned after eight days). Old state IDs remain
+usable, but a legacy run timestamp does not count as issue coverage. Scheduled
+and manual live runs both skip a delivered issue. The cache key is unique per
+run attempt so retries restore the latest available state.
 
-A third cron, `37 3 * * 1-5` (`CRON_CATCHUP`), is live in both seasons and
-arrives a couple of hours after the main one. Every scheduled run passes
-`--once-per-day`, which exits quietly if `state.json` says a digest already
-reached Slack today (Berlin date), so on a normal day the catch-up does nothing.
-It posts only when the main run failed or never fired:
-
-- On 2026-11-02 and 2026-11-03 `oaipmh.arxiv.org` stopped answering during the
-  main run. Every request hit the read timeout, the old ~5 minute retry budget
-  ran out, and with nothing to try again later both days were lost. The same
-  request answered in ~3 s from a GitHub runner later that morning.
-- On 2026-10-31 GitHub fired neither DST cron at all.
-
-On 2026-11-06 the stall outlasted the whole ~20 minute retry budget (07:57 to
-08:16 UTC and still down at 08:28) while `arxiv.org`, `rss.arxiv.org` and the
-listing pages all answered normally. So when the harvest fails, the run now
-falls back to `rss.arxiv.org/rss/quant-ph` (`ARXIV_RSS_URL`), which holds the
-latest announcement, and posts that with a note saying it is partial. It
-records the delivery (`last_delivered`, which `--once-per-day` checks) but
-leaves the harvest window (`last_run`) where it was. The next successful OAI
-harvest therefore backfills any days the RSS feed could not cover, and skips
-what the RSS digest already posted by versioned id.
-
-Whichever of the main and catch-up runs delivers first wins; the other skips, so
-GitHub delivering them out of order cannot double-post. Manual
-*Run workflow* dispatches do not pass `--once-per-day` and always post.
-
-## State and de-duplication
-
-`state.json` holds the last run timestamp and the ids already posted, and is
-carried between runs by `actions/cache`. Entries older than
-`STATE_MAX_AGE_DAYS` (8) are pruned on every save.
-
-If the cache is ever evicted — GitHub drops caches untouched for 7 days, which
-daily runs will not hit — the script falls back to a 1-day lookback (3 days on
-Mondays). Worst case you see one repeated digest, never a silent gap.
-
-## What changed from the original script
-
-- **Papers are harvested over OAI-PMH.** `export.arxiv.org/api/query` is
-  answered with an empty-bodied HTTP 406 by arXiv's edge for every command-line
-  client, so the digest reads `oaipmh.arxiv.org/oai` instead — arXiv's supported
-  bulk interface. It takes the window as a `from=YYYY-MM-DD` date and pages with
-  a `resumptionToken` rather than truncating at a fixed result count. The
-  `arXivRaw` metadata format is the one that carries per-version dates at second
-  resolution, so the window filter stays exact; `from` is only a coarse
-  pre-filter and is deliberately widened by a day.
-- **LaTeX escapes are decoded.** `arXivRaw` hands back the submitted TeX source
-  where the Atom API handed back rendered Unicode, so names reached Slack as
-  `Schr\"odinger` and `S\'anchez-Soto`. Titles, abstracts and authors are run
-  through `pylatexenc` on the way in. This is not cosmetic: the author matcher
-  below folds diacritics before comparing, and a backslash escape is not a
-  diacritic, so accented watch-list names had stopped matching *silently*.
-  Mathematics is decoded in `math_mode="verbatim"` — everything between `$...$`
-  is passed through exactly as submitted, because a half-rendered formula reads
-  worse than the TeX it came from. Bare `&`, `%` and `#`, which submitters leave
-  unescaped in prose, are protected first; unguarded, TeX reads `&` as a table
-  separator and `%` as a comment that swallows the rest of the line.
-- **Replacements now appear.** A paper counts as a replacement when its highest
-  `<version>` is above v1, and the window is applied to the newest version's
-  date rather than v1's. As written before, a v2 could never surface: it has an
-  old `published` date and was filtered out before it was ever scored. Replacements
-  get their own section and are excluded from the theme buckets so they do not
-  crowd out new work.
-- **`save_state` actually prunes.** It computed a `cutoff` and then never used
-  it, so `sent_ids` grew without bound.
-- **Author matching is token-aware and accent-folding.** The old substring test
-  had errors in both directions:
-
-  | author on paper | watch entry | old | new |
-  |---|---|---|---|
-  | `Yuhao Meng` | Yu Meng | matched (wrong) | no match |
-  | `Adán Cabello` | Adan Cabello | no match (wrong) | matched |
-
-  The accent case matters — the name reaches the matcher as `Adán Cabello`
-  (`Ad\'an Cabello` before decoding), so that watch entry never fired. Initials still work in both directions: `C.-F. Li`
-  matches `Chuan-Feng Li`, and `Zi-Feng Li` correctly does not.
-- **Slack's 50-block limit is respected.** A busy day could previously build a
-  payload Slack rejects outright; `chunk_blocks` now splits it across messages.
-- **A partial harvest is never delivered.** If a later page of the harvest
-  fails, the run exits without advancing `state.json`, so the next run covers
-  the same window again instead of skipping what it never read.
-- **Retries and a User-Agent.** OAI-PMH flow control (HTTP 503 +
-  `Retry-After`) is honoured. Network errors, timeouts and 5xx are retried six
-  times with exponential backoff (20 s, 40 s, 80 s, 160 s, 300 s) and a
-  (15 s connect, 90 s read) timeout, which rides out roughly 20 minutes of arXiv
-  not answering before the run fails and leaves it to the catch-up cron. 4xx
-  fails immediately with its status, headers and body logged.
-- **Cross-lists are labelled** with their primary category.
-- **`--dry-run`** prints the payload; **`--from-file`** parses a saved OAI-PMH
-  response, so you can iterate on filters without hitting the network.
+RSS contains one issue. The same-day catch-up does not recover older days if
+both runs miss the feed. Review [arXiv's dated announcements](https://arxiv.org/catchup/quant-ph)
+for past dates, or use a saved RSS issue with `--from-file` for a dry-run preview.
+This change does not replay old batches or alter Slack delivery settings.
 
 ## Two filter notes worth a look
 
@@ -168,17 +81,13 @@ because they showed up in testing:
 ## Running locally
 
 ```bash
-pip install -r requirements.txt
-python test_digest.py                              # matcher + parser checks
-python digest.py --dry-run \
-    --from-file fixtures/oai_listrecords.xml       # render without posting
-SLACK_WEBHOOK_URL=https://hooks.slack.com/... python digest.py
+uv sync --locked
+uv run --locked python test_digest.py
+uv run --locked python digest.py --dry-run --from-file fixtures/rss_quant-ph.xml
+# Preview the current issue without posting:
+uv run --locked python digest.py --dry-run
 ```
 
-## Tunables
-
-All read from the environment, with the defaults in `config.py`:
-`ARXIV_OAI_URL` (`https://oaipmh.arxiv.org/oai`), `ARXIV_OAI_SET`
-(`physics:quant-ph`), `ARXIV_OAI_MAX_PAGES` (20), `INCLUDE_REPLACEMENTS` (on).
-
-Themes and the watched-author list live at the top of `digest.py`.
+The live digest reads `ARXIV_RSS_URL` (defaults to quant-ph),
+`INCLUDE_REPLACEMENTS` (on by default) and `SLACK_WEBHOOK_URL`.
+Themes and the watched-author list are at the top of `digest.py`.
