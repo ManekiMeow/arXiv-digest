@@ -22,10 +22,8 @@ ARXIV_OAI_SET = os.environ.get("ARXIV_OAI_SET", "physics:quant-ph")
 # pages; 20 only ever stops a runaway loop.
 ARXIV_OAI_MAX_PAGES = int(os.environ.get("ARXIV_OAI_MAX_PAGES", "20"))
 
-# Fallback when the OAI-PMH harvest fails: the RSS feed of the latest daily
-# announcement. It is served separately from oaipmh.arxiv.org and stayed up
-# through the OAI outages of 2026-11-02/03/05/06. It only ever holds one day, so
-# days missed while OAI is down are backfilled by the next successful harvest.
+# Current daily announcement. RSS pubDate, not OAI submission timestamps,
+# determines which issue the digest can deliver.
 ARXIV_RSS_URL = os.environ.get("ARXIV_RSS_URL", "https://rss.arxiv.org/rss/quant-ph")
 
 # Include v2+ papers (replacements) in the digest.
@@ -48,6 +46,4 @@ ARXIV_RETRIES = 6
 ARXIV_BACKOFF_BASE = 20
 ARXIV_BACKOFF_CAP = 300
 
-# Calendar used for "has today's digest already gone out?" (--once-per-day).
-DIGEST_TZ = "Europe/Berlin"
 USER_AGENT = "arxiv-quant-ph-digest/1.0 (personal research digest; contact via GitHub)"
